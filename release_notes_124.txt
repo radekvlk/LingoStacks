@@ -1,0 +1,10 @@
+<en-GB>
+• Direct Google Play feedback & pre-filled diagnostic bug report options in Settings.
+• Fixed Share App button in Google Play builds to share the official Play Store link.
+• General stability and closed-testing polish.
+</en-GB>
+<cs-CZ>
+• Přímá tlačítka v Nastavení pro zpětnou vazbu na Google Play a nahlášení chyby e-mailem s diagnostikou.
+• Oprava tlačítka Doporučit aplikaci ve verzi z Google Play (sdílí přímý odkaz do Obchodu Play).
+• Vylepšení stability pro uzavřené testování.
+</cs-CZ>

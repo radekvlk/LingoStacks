@@ -4,6 +4,7 @@ import android.Manifest
 import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.core.content.ContextCompat
@@ -39,6 +40,7 @@ import androidx.compose.material.icons.filled.AccountCircle
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.Email
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.KeyboardArrowDown
@@ -59,6 +61,7 @@ import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.Leaderboard
+import androidx.compose.material.icons.filled.RateReview
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -69,6 +72,7 @@ import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.lifecycle.Lifecycle
@@ -1846,6 +1850,65 @@ private fun AppVersionSectionCard(
     val targetShareVersion = available?.versionName ?: versionName
     val directApkDownloadUrl = available?.apkDownloadUrl?.takeIf { it.isNotBlank() }
         ?: "https://github.com/$cleanSlug/releases/latest/download/LingoStacks.apk"
+    val playStoreWebUrl = "https://play.google.com/store/apps/details?id=${context.packageName}"
+    val playStoreMarketUrl = "market://details?id=${context.packageName}"
+    val supportEmail = "radek.vlk.app@gmail.com"
+
+    val openPlayStoreFeedback: () -> Unit = {
+        try {
+            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(playStoreMarketUrl)))
+        } catch (_: Exception) {
+            try {
+                uriHandler.openUri(playStoreWebUrl)
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    val sendFeedbackEmail: () -> Unit = {
+        val distributionLabel = if (cz.slovickaspeak.app.BuildConfig.IS_PLAY_STORE) "Google Play" else "GitHub"
+        val buildCode = cz.slovickaspeak.app.BuildConfig.VERSION_CODE
+        val subject = "LingoStacks v$versionName (Build $buildCode) - ${if (strings.isCzech) "Zpětná vazba" else "Feedback"}"
+        val body = if (strings.isCzech) {
+            "Dobrý den,\n\n[Napište prosím svůj podnět nebo popis chyby]\n\n---\nAplikace: LingoStacks v$versionName (build $buildCode, $distributionLabel)\nAndroid: ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})\nZařízení: ${Build.MANUFACTURER} ${Build.MODEL}"
+        } else {
+            "Hello,\n\n[Please describe your feedback or issue]\n\n---\nApp: LingoStacks v$versionName (build $buildCode, $distributionLabel)\nAndroid: ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})\nDevice: ${Build.MANUFACTURER} ${Build.MODEL}"
+        }
+        val mailIntent = Intent(
+            Intent.ACTION_SENDTO,
+            Uri.parse("mailto:$supportEmail?subject=${Uri.encode(subject)}&body=${Uri.encode(body)}")
+        )
+        try {
+            context.startActivity(
+                Intent.createChooser(
+                    mailIntent,
+                    if (strings.isCzech) "Odeslat zpětnou vazbu" else "Send Feedback"
+                )
+            )
+        } catch (_: Exception) {
+        }
+    }
+
+    val sharePlayStoreLink: () -> Unit = {
+        val shareBody = if (strings.isCzech) {
+            "Vyzkoušej LingoStacks pro učení slovíček hlasem na Google Play: $playStoreWebUrl"
+        } else {
+            "Try LingoStacks for voice-powered vocabulary learning on Google Play: $playStoreWebUrl"
+        }
+        val sendIntent = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(Intent.EXTRA_SUBJECT, "LingoStacks v$versionName")
+            putExtra(Intent.EXTRA_TEXT, shareBody)
+        }
+        val chooser = Intent.createChooser(
+            sendIntent,
+            if (strings.isCzech) "Doporučit aplikaci" else "Share App"
+        )
+        try {
+            context.startActivity(chooser)
+        } catch (_: Exception) {
+        }
+    }
 
     val shareDirectApkLink: () -> Unit = {
         val shareBody = if (strings.isCzech) {
@@ -1960,293 +2023,128 @@ private fun AppVersionSectionCard(
             ) {
                 Column(modifier = Modifier.fillMaxWidth()) {
                     if (cz.slovickaspeak.app.BuildConfig.IS_PLAY_STORE) {
-                        // Google Play compliant actions (Web + Privacy Policy + Share)
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable {
-                                    try {
-                                        uriHandler.openUri(projectWebsiteUrl)
-                                    } catch (_: Exception) {
-                                    }
-                                }
-                                .padding(horizontal = 13.dp, vertical = 11.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(26.dp)
-                                    .clip(CircleShape)
-                                    .background(AppleBlueTint),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Icon(
-                                    imageVector = Icons.AutoMirrored.Filled.OpenInNew,
-                                    contentDescription = null,
-                                    tint = AppleBlue,
-                                    modifier = Modifier.size(14.dp)
-                                )
-                            }
-                            Text(
-                                text = if (strings.isCzech) "Webové stránky projektu" else "Official Website",
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.Medium,
-                                color = TextDark,
-                                modifier = Modifier.weight(1f)
-                            )
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
-                                contentDescription = null,
-                                tint = TextMuted,
-                                modifier = Modifier.size(18.dp)
-                            )
-                        }
-
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(start = 49.dp)
-                                .height(0.5.dp)
-                                .background(CardBorderGray.copy(alpha = 0.45f))
+                        // Google Play compliant actions (Feedback + Bug report email + Web + Privacy Policy + Share Play Store link)
+                        AboutActionRow(
+                            icon = Icons.Filled.RateReview,
+                            iconTint = AppleOrange,
+                            iconBg = AppleOrange.copy(alpha = 0.16f),
+                            title = if (strings.isCzech) "Zpětná vazba na Google Play" else "Send Feedback on Google Play",
+                            subtitle = if (strings.isCzech) "Zanechte zpětnou vazbu v Obchodě Play" else "Leave private feedback on Google Play",
+                            onClick = openPlayStoreFeedback
                         )
 
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable {
-                                    try {
-                                        uriHandler.openUri("https://radekvlk.github.io/LingoStacks/privacy.html")
-                                    } catch (_: Exception) {
-                                    }
-                                }
-                                .padding(horizontal = 13.dp, vertical = 11.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(26.dp)
-                                    .clip(CircleShape)
-                                    .background(AppleGreenTint),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.Info,
-                                    contentDescription = null,
-                                    tint = AppleGreenDark,
-                                    modifier = Modifier.size(14.dp)
-                                )
-                            }
-                            Text(
-                                text = if (strings.isCzech) "Zásady ochrany soukromí" else "Privacy Policy",
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.Medium,
-                                color = TextDark,
-                                modifier = Modifier.weight(1f)
-                            )
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
-                                contentDescription = null,
-                                tint = TextMuted,
-                                modifier = Modifier.size(18.dp)
-                            )
-                        }
+                        AboutRowDivider()
 
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(start = 49.dp)
-                                .height(0.5.dp)
-                                .background(CardBorderGray.copy(alpha = 0.45f))
+                        AboutActionRow(
+                            icon = Icons.Filled.Email,
+                            iconTint = ApplePurple,
+                            iconBg = ApplePurple.copy(alpha = 0.16f),
+                            title = if (strings.isCzech) "Nahlásit chybu e-mailem" else "Report a Bug via Email",
+                            subtitle = supportEmail,
+                            onClick = sendFeedbackEmail
                         )
 
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable(onClick = shareDirectApkLink)
-                                .padding(horizontal = 13.dp, vertical = 11.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(26.dp)
-                                    .clip(CircleShape)
-                                    .background(AppleBlueTint),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.Share,
-                                    contentDescription = null,
-                                    tint = AppleBlue,
-                                    modifier = Modifier.size(14.dp)
-                                )
+                        AboutRowDivider()
+
+                        AboutActionRow(
+                            icon = Icons.AutoMirrored.Filled.OpenInNew,
+                            iconTint = AppleBlue,
+                            iconBg = AppleBlueTint,
+                            title = if (strings.isCzech) "Webové stránky projektu" else "Official Website",
+                            onClick = {
+                                try {
+                                    uriHandler.openUri(projectWebsiteUrl)
+                                } catch (_: Exception) {
+                                }
                             }
-                            Text(
-                                text = if (strings.isCzech) "Doporučit aplikaci" else "Share App",
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.Medium,
-                                color = TextDark,
-                                modifier = Modifier.weight(1f)
-                            )
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
-                                contentDescription = null,
-                                tint = TextMuted,
-                                modifier = Modifier.size(18.dp)
-                            )
-                        }
+                        )
+
+                        AboutRowDivider()
+
+                        AboutActionRow(
+                            icon = Icons.Default.Info,
+                            iconTint = AppleGreenDark,
+                            iconBg = AppleGreenTint,
+                            title = if (strings.isCzech) "Zásady ochrany soukromí" else "Privacy Policy",
+                            onClick = {
+                                try {
+                                    uriHandler.openUri("https://radekvlk.github.io/LingoStacks/privacy.html")
+                                } catch (_: Exception) {
+                                }
+                            }
+                        )
+
+                        AboutRowDivider()
+
+                        AboutActionRow(
+                            icon = Icons.Default.Share,
+                            iconTint = AppleBlue,
+                            iconBg = AppleBlueTint,
+                            title = if (strings.isCzech) "Doporučit aplikaci" else "Share App",
+                            onClick = sharePlayStoreLink
+                        )
                     } else {
-                        // GitHub direct release actions (Releases + Direct APK + Ko-fi donate)
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable {
-                                    try {
-                                        uriHandler.openUri(githubReleasesUrl)
-                                    } catch (_: Exception) {
-                                    }
+                        // GitHub direct release actions (Releases + Feedback Email + Direct APK + Ko-fi donate)
+                        AboutActionRow(
+                            icon = Icons.AutoMirrored.Filled.OpenInNew,
+                            iconTint = AppleBlue,
+                            iconBg = AppleBlueTint,
+                            title = if (strings.isCzech) {
+                                "Nejnovější vydání na GitHubu"
+                            } else {
+                                "Download latest on GitHub"
+                            },
+                            onClick = {
+                                try {
+                                    uriHandler.openUri(githubReleasesUrl)
+                                } catch (_: Exception) {
                                 }
-                                .padding(horizontal = 13.dp, vertical = 11.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(26.dp)
-                                    .clip(CircleShape)
-                                    .background(AppleBlueTint),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Icon(
-                                    imageVector = Icons.AutoMirrored.Filled.OpenInNew,
-                                    contentDescription = null,
-                                    tint = AppleBlue,
-                                    modifier = Modifier.size(14.dp)
-                                )
                             }
-                            Text(
-                                text = if (strings.isCzech) {
-                                    "Nejnovější vydání na GitHubu"
-                                } else {
-                                    "Download latest on GitHub"
-                                },
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.Medium,
-                                color = TextDark,
-                                modifier = Modifier.weight(1f)
-                            )
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
-                                contentDescription = null,
-                                tint = TextMuted,
-                                modifier = Modifier.size(18.dp)
-                            )
-                        }
-
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(start = 49.dp)
-                                .height(0.5.dp)
-                                .background(CardBorderGray.copy(alpha = 0.45f))
                         )
 
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable(onClick = shareDirectApkLink)
-                                .padding(horizontal = 13.dp, vertical = 11.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(26.dp)
-                                    .clip(CircleShape)
-                                    .background(AppleBlueTint),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.Share,
-                                    contentDescription = null,
-                                    tint = AppleBlue,
-                                    modifier = Modifier.size(14.dp)
-                                )
-                            }
-                            Text(
-                                text = if (strings.isCzech) {
-                                    "Sdílet odkaz ke stažení (APK)"
-                                } else {
-                                    "Share direct APK link"
-                                },
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.Medium,
-                                color = TextDark,
-                                modifier = Modifier.weight(1f)
-                            )
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
-                                contentDescription = null,
-                                tint = TextMuted,
-                                modifier = Modifier.size(18.dp)
-                            )
-                        }
+                        AboutRowDivider()
 
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(start = 49.dp)
-                                .height(0.5.dp)
-                                .background(CardBorderGray.copy(alpha = 0.45f))
+                        AboutActionRow(
+                            icon = Icons.Filled.Email,
+                            iconTint = ApplePurple,
+                            iconBg = ApplePurple.copy(alpha = 0.16f),
+                            title = if (strings.isCzech) "Odeslat zpětnou vazbu e-mailem" else "Send Feedback via Email",
+                            subtitle = supportEmail,
+                            onClick = sendFeedbackEmail
                         )
 
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable {
-                                    try {
-                                        uriHandler.openUri("https://ko-fi.com/radekvlk")
-                                    } catch (_: Exception) {
-                                    }
+                        AboutRowDivider()
+
+                        AboutActionRow(
+                            icon = Icons.Default.Share,
+                            iconTint = AppleBlue,
+                            iconBg = AppleBlueTint,
+                            title = if (strings.isCzech) {
+                                "Sdílet odkaz ke stažení (APK)"
+                            } else {
+                                "Share direct APK link"
+                            },
+                            onClick = shareDirectApkLink
+                        )
+
+                        AboutRowDivider()
+
+                        AboutActionRow(
+                            icon = Icons.Default.Favorite,
+                            iconTint = Color(0xFFFF5E5B),
+                            iconBg = Color(0xFFFF5E5B).copy(alpha = 0.14f),
+                            title = if (strings.isCzech) {
+                                "Podpořit vývoj (Ko-fi)"
+                            } else {
+                                "Support development (Ko-fi)"
+                            },
+                            onClick = {
+                                try {
+                                    uriHandler.openUri("https://ko-fi.com/radekvlk")
+                                } catch (_: Exception) {
                                 }
-                                .padding(horizontal = 13.dp, vertical = 11.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(26.dp)
-                                    .clip(CircleShape)
-                                    .background(Color(0xFFFF5E5B).copy(alpha = 0.14f)),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.Favorite,
-                                    contentDescription = null,
-                                    tint = Color(0xFFFF5E5B),
-                                    modifier = Modifier.size(14.dp)
-                                )
                             }
-                            Text(
-                                text = if (strings.isCzech) {
-                                    "Podpořit vývoj (Ko-fi)"
-                                } else {
-                                    "Support development (Ko-fi)"
-                                },
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.Medium,
-                                color = TextDark,
-                                modifier = Modifier.weight(1f)
-                            )
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
-                                contentDescription = null,
-                                tint = TextMuted,
-                                modifier = Modifier.size(18.dp)
-                            )
-                        }
+                        )
                     }
                 }
             }
@@ -2345,6 +2243,76 @@ private fun AppVersionSectionCard(
             )
         }
     }
+}
+
+@Composable
+private fun AboutActionRow(
+    icon: ImageVector,
+    iconTint: Color,
+    iconBg: Color,
+    title: String,
+    subtitle: String? = null,
+    onClick: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .padding(horizontal = 13.dp, vertical = 11.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Box(
+            modifier = Modifier
+                .size(26.dp)
+                .clip(CircleShape)
+                .background(iconBg),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = iconTint,
+                modifier = Modifier.size(14.dp)
+            )
+        }
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = title,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Medium,
+                color = TextDark,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            if (!subtitle.isNullOrBlank()) {
+                Text(
+                    text = subtitle,
+                    fontSize = 11.sp,
+                    color = TextMuted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+        Icon(
+            imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+            contentDescription = null,
+            tint = TextMuted,
+            modifier = Modifier.size(18.dp)
+        )
+    }
+}
+
+@Composable
+private fun AboutRowDivider() {
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(start = 49.dp)
+            .height(0.5.dp)
+            .background(CardBorderGray.copy(alpha = 0.45f))
+    )
 }
 
 @Composable
