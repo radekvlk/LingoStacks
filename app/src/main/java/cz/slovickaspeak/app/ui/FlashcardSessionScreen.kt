@@ -2055,7 +2055,7 @@ private fun AppleSessionTopBar(
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
@@ -2077,7 +2077,8 @@ private fun AppleSessionTopBar(
                         fontSize = if (isConstrained) 13.sp else 14.sp,
                         color = TextDark,
                         maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false)
                     )
                     Surface(
                         shape = RoundedCornerShape(50),
@@ -2088,6 +2089,8 @@ private fun AppleSessionTopBar(
                             fontSize = 10.sp,
                             fontWeight = FontWeight.Bold,
                             color = levelColor,
+                            maxLines = 1,
+                            softWrap = false,
                             modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
                         )
                     }

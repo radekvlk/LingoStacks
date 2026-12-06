@@ -1956,6 +1956,8 @@ private fun DeckCard(
                                 color = levelColor,
                                 fontWeight = FontWeight.Bold,
                                 fontSize = 11.sp,
+                                maxLines = 1,
+                                softWrap = false,
                                 modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
                             )
                         }
@@ -1971,14 +1973,18 @@ private fun DeckCard(
                                 text = strings.wordsInDeck(deck.words.size),
                                 fontSize = 12.sp,
                                 color = TextMuted,
-                                fontWeight = FontWeight.Medium
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                         } else if (isMastered) {
                             Text(
                                 text = if (strings.isCzech) "${deck.words.size} zvládnuto" else "${deck.words.size} mastered",
                                 fontSize = 12.sp,
                                 color = AppleGreen,
-                                fontWeight = FontWeight.SemiBold
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
                             )
                         } else {
                             val statusText = if (strings.isCzech) {

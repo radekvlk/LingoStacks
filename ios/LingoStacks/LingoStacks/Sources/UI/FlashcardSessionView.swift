@@ -142,6 +142,8 @@ public struct FlashcardSessionView: View {
                 Text(deck.level.label)
                     .font(.system(size: 11, weight: .bold))
                     .foregroundColor(deck.level.accentColor)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
                     .padding(.horizontal, 7)
                     .padding(.vertical, 3)
                     .background(deck.level.accentColor.opacity(0.14))
