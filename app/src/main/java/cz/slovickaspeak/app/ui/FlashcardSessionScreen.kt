@@ -73,6 +73,7 @@ import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
@@ -101,15 +102,49 @@ import cz.slovickaspeak.app.ui.theme.*
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 
-private enum class CardFeedbackState {
+internal enum class CardFeedbackState {
     NEUTRAL,
     SPOKEN_WRONG_FLASH,
     SPOKEN_CORRECT,
     SWIPED_CORRECT,
     SWIPED_WRONG
+}
+
+internal enum class SwipeDecision {
+    KNOW,
+    DONT_KNOW,
+    SNAP_BACK
+}
+
+internal fun isFlashcardInteractive(
+    isTransitioning: Boolean,
+    feedbackState: CardFeedbackState
+): Boolean {
+    return !isTransitioning &&
+        (feedbackState == CardFeedbackState.NEUTRAL || feedbackState == CardFeedbackState.SPOKEN_WRONG_FLASH)
+}
+
+internal fun evaluateSwipeDecision(
+    totalOffsetPx: Float,
+    velocityXPxPerSec: Float,
+    distanceThresholdPx: Float,
+    flingVelocityThresholdPxPerSec: Float,
+    minFlingDistancePx: Float
+): SwipeDecision {
+    return when {
+        totalOffsetPx > distanceThresholdPx ||
+            (totalOffsetPx >= minFlingDistancePx && velocityXPxPerSec >= flingVelocityThresholdPxPerSec) ->
+            SwipeDecision.KNOW
+        totalOffsetPx < -distanceThresholdPx ||
+            (totalOffsetPx <= -minFlingDistancePx && velocityXPxPerSec <= -flingVelocityThresholdPxPerSec) ->
+            SwipeDecision.DONT_KNOW
+        else -> SwipeDecision.SNAP_BACK
+    }
 }
 
 private val AppleGlideEasing = CubicBezierEasing(0.22f, 1.0f, 0.36f, 1.0f)
@@ -193,10 +228,19 @@ fun FlashcardSessionScreen(
     var isAppResumed by remember { mutableStateOf(true) }
     var rmsLevel by remember { mutableFloatStateOf(0f) }
 
+    val configuration = LocalConfiguration.current
+    val density = LocalDensity.current
+    val swipeThresholdPx = with(density) { 64.dp.toPx() }
+    val swipeFlingVelocityPx = with(density) { 520.dp.toPx() }
+    val swipeMinFlingDistancePx = with(density) { 28.dp.toPx() }
+    val exitDistancePx = maxOf(1050f, with(density) { configuration.screenWidthDp.dp.toPx() } * 1.05f)
+
     // GPU-driven Animatables (read ONLY inside graphicsLayer draw phase to avoid layout thrashing)
     val offsetX = remember { Animatable(0f) }
     val cardScale = remember { Animatable(1f) }
     val cardAlpha = remember { Animatable(1f) }
+    var dragOffsetX by remember { mutableFloatStateOf(0f) }
+    var isActiveDrag by remember { mutableStateOf(false) }
 
     val currentWordState by rememberUpdatedState(currentWord)
     val feedbackStateUpdated by rememberUpdatedState(feedbackState)
@@ -207,10 +251,29 @@ fun FlashcardSessionScreen(
     var speechControllerRef by remember { mutableStateOf<SpeechSessionController?>(null) }
     var wrongWordDebounceJob by remember { mutableStateOf<Job?>(null) }
     var wrongFlashResetJob by remember { mutableStateOf<Job?>(null) }
+    var cardTransitionJob by remember { mutableStateOf<Job?>(null) }
+    var cardSnapBackJob by remember { mutableStateOf<Job?>(null) }
     var lastFlashedWrongWord by remember { mutableStateOf<String?>(null) }
     var cardActiveTimestamp by remember(wordsToPractice) { mutableLongStateOf(SystemClock.uptimeMillis()) }
 
     val currentView = LocalView.current
+
+    fun isCardCurrentlyInteractive(): Boolean =
+        isFlashcardInteractive(isTransitioningCard, feedbackState)
+
+    fun snapCardBackToCenter() {
+        if (isTransitioningCard) return
+        cardSnapBackJob?.cancel()
+        cardSnapBackJob = coroutineScope.launch {
+            val startX = offsetX.value + dragOffsetX
+            offsetX.snapTo(startX)
+            dragOffsetX = 0f
+            offsetX.animateTo(
+                targetValue = 0f,
+                animationSpec = tween(durationMillis = 220, easing = AppleGlideEasing)
+            )
+        }
+    }
 
     // Movement simulates touch: screen is kept awake ONLY while cards are actively moving/transitioning.
     // When stationary, keepScreenOn is false so the device naturally follows its native display timeout.
@@ -232,8 +295,8 @@ fun FlashcardSessionScreen(
         // Ignore stale audio that finished decoding from the previous card transition (within 550ms)
         if (now - cardActiveTimestamp < 550L) return
 
-        val currentState = feedbackStateUpdated
-        if (currentState != CardFeedbackState.NEUTRAL && currentState != CardFeedbackState.SPOKEN_WRONG_FLASH) return
+        if (!isCardCurrentlyInteractive()) return
+        val currentState = feedbackState
         if (currentState == CardFeedbackState.SPOKEN_WRONG_FLASH &&
             lastFlashedWrongWord.equals(heardSnippet, ignoreCase = true)
         ) {
@@ -247,16 +310,18 @@ fun FlashcardSessionScreen(
         feedbackState = CardFeedbackState.SPOKEN_WRONG_FLASH
 
         wrongFlashResetJob = coroutineScope.launch {
-            // Subtle iOS horizontal error shake on GPU layer
-            launch {
-                offsetX.animateTo(-18f, tween(45, easing = FastOutSlowInEasing))
-                offsetX.animateTo(18f, tween(45, easing = FastOutSlowInEasing))
-                offsetX.animateTo(-11f, tween(45, easing = FastOutSlowInEasing))
-                offsetX.animateTo(11f, tween(45, easing = FastOutSlowInEasing))
-                offsetX.animateTo(0f, tween(55, easing = FastOutSlowInEasing))
+            // Subtle iOS horizontal error shake on GPU layer (skip if finger is currently dragging the card)
+            if (!isActiveDrag && !isTransitioningCard && dragOffsetX == 0f) {
+                launch {
+                    offsetX.animateTo(-18f, tween(45, easing = FastOutSlowInEasing))
+                    offsetX.animateTo(18f, tween(45, easing = FastOutSlowInEasing))
+                    offsetX.animateTo(-11f, tween(45, easing = FastOutSlowInEasing))
+                    offsetX.animateTo(11f, tween(45, easing = FastOutSlowInEasing))
+                    offsetX.animateTo(0f, tween(55, easing = FastOutSlowInEasing))
+                }
             }
             delay(1100L)
-            if (feedbackStateUpdated == CardFeedbackState.SPOKEN_WRONG_FLASH) {
+            if (feedbackState == CardFeedbackState.SPOKEN_WRONG_FLASH) {
                 feedbackState = CardFeedbackState.NEUTRAL
                 lastFlashedWrongWord = null
             }
@@ -268,16 +333,20 @@ fun FlashcardSessionScreen(
         method: AnswerMethod,
         spokenMatch: String? = null
     ) {
-        setCardMovingAwake(true)
         val word = currentWordState ?: return
-        val currentState = feedbackStateUpdated
-        if (isTransitioningUpdated || (currentState != CardFeedbackState.NEUTRAL && currentState != CardFeedbackState.SPOKEN_WRONG_FLASH)) return
+        if (!isCardCurrentlyInteractive()) return
 
         isTransitioningCard = true
+        isActiveDrag = false
+        setCardMovingAwake(true)
+        cardSnapBackJob?.cancel()
+        cardSnapBackJob = null
         showRecentWordsPanel = false
         toggleFeedbackPopup = null
         wrongWordDebounceJob?.cancel()
+        wrongWordDebounceJob = null
         wrongFlashResetJob?.cancel()
+        wrongFlashResetJob = null
         lastFlashedWrongWord = null
 
         feedbackState = when {
@@ -298,148 +367,177 @@ fun FlashcardSessionScreen(
             speechControllerRef?.pauseForCardTransition()
         }
 
-        coroutineScope.launch {
-            // Exit direction: Right (+1050f) for Correct/Know, Left (-1050f) for Wrong/Don't know
-            val exitTargetX = if (isCorrect) 1050f else -1050f
-            var speechFinished = !shouldPronounce
-
-            // Start pronunciation immediately in parallel so card exit glides smoothly without any freeze
-            if (shouldPronounce) {
-                speechControllerRef?.speakEnglish(word.english) {
-                    speechFinished = true
+        val speechFinished = AtomicBoolean(!shouldPronounce)
+        cardTransitionJob = coroutineScope.launch {
+            var sessionCompleted = false
+            try {
+                if (dragOffsetX != 0f) {
+                    val startX = offsetX.value + dragOffsetX
+                    offsetX.snapTo(startX)
+                    dragOffsetX = 0f
                 }
-            }
 
-            if (method == AnswerMethod.SPOKEN_CORRECT) {
-                // Quick pulse before gliding off-screen
-                cardScale.animateTo(1.035f, tween(60, easing = FastOutSlowInEasing))
-                cardScale.animateTo(1.0f, tween(60, easing = FastOutSlowInEasing))
-            }
+                // Exit direction: Right (+exitDistancePx) for Correct/Know, Left (-exitDistancePx) for Wrong/Don't know
+                val exitTargetX = if (isCorrect) exitDistancePx else -exitDistancePx
 
-            // 1. Current card ALWAYS glides off-screen smoothly right away (never snaps back or freezes)
-            launch {
-                cardAlpha.animateTo(0f, tween(durationMillis = 185, easing = FastOutSlowInEasing))
-            }
-            launch {
-                cardScale.animateTo(0.94f, tween(durationMillis = 195, easing = FastOutSlowInEasing))
-            }
-            offsetX.animateTo(
-                targetValue = exitTargetX,
-                animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing)
-            )
-
-            // 2. If enabled in settings, pop a compact bounce readback card in the vacated center while TTS speaks
-            val shouldShowReadbackOverlay = shouldPronounce && progressState.pauseCardWhileSpeaking
-            if (shouldShowReadbackOverlay) {
-                readbackIsCorrect = isCorrect
-                readbackIsReversed = cardWasReversed
-                readbackWord = word
-                val holdStart = SystemClock.uptimeMillis()
-                val dynamicMaxWaitMs = (2000L + word.english.length * 60L).coerceIn(2000L, 4500L)
-                while (!speechFinished && SystemClock.uptimeMillis() - holdStart < dynamicMaxWaitMs) {
-                    delay(40L)
-                }
-                val elapsedHold = SystemClock.uptimeMillis() - holdStart
-                if (elapsedHold < 2000L) {
-                    delay(2000L - elapsedHold)
-                } else {
-                    delay(220L)
-                }
-                readbackWord = null
-                delay(115L)
-            }
-
-            val attempt = CardAttemptResult(
-                word = word,
-                isCorrect = isCorrect && !usedHintOnCurrentCard,
-                method = method,
-                spokenTranscript = spokenMatch ?: lastHeardText,
-                wasReversed = cardWasReversed
-            )
-            results.add(attempt)
-            progressState.recordCardAttempt(
-                result = attempt,
-                usedHint = usedHintOnCurrentCard,
-                isReversed = cardWasReversed
-            )
-
-            when {
-                !isCorrect -> {
-                    // Stage 1 (Unknown): Mark for 2-stage confirmation and re-insert 3 cards ahead for immediate recall
-                    if (word.id !in wordsNeedingSecondConfirmation) {
-                        wordsNeedingSecondConfirmation.add(word.id)
-                    }
-                    val reinsertIndex = (currentIndex + 3).coerceAtMost(sessionQueue.size)
-                    sessionQueue.add(reinsertIndex, word)
-                }
-                usedHintOnCurrentCard -> {
-                    // Assisted Recall (used hint): Must be answered once without a hint 5 cards ahead before counting!
-                    val reinsertIndex = (currentIndex + 5).coerceAtMost(sessionQueue.size)
-                    sessionQueue.add(reinsertIndex, word)
-                }
-                word.id in wordsNeedingSecondConfirmation -> {
-                    // Stage 2 (First unassisted recall after a mistake):
-                    // Remove from first-check list and schedule one final confirmation 7 cards ahead!
-                    wordsNeedingSecondConfirmation.remove(word.id)
-                    val reinsertIndex = (currentIndex + 7).coerceAtMost(sessionQueue.size)
-                    sessionQueue.add(reinsertIndex, word)
-                }
-                else -> {
-                    // Unassisted mastery confirmed!
-                    masteredInSessionCount += 1
-                    if (word.id !in masteredWordIdsInSession) {
-                        masteredWordIdsInSession.add(word.id)
+                // Start pronunciation immediately in parallel so card exit glides smoothly without any freeze
+                if (shouldPronounce) {
+                    speechControllerRef?.speakEnglish(word.english) {
+                        speechFinished.set(true)
                     }
                 }
-            }
 
-            if (masteredWordIdsInSession.size >= sessionTargetCount || currentIndex + 1 >= sessionQueue.size) {
-                // Only on the very last card: let final pronunciation finish before disposing SpeechController
-                val startWait = SystemClock.uptimeMillis()
-                while (!speechFinished && SystemClock.uptimeMillis() - startWait < 1000L) {
-                    delay(40L)
+                if (method == AnswerMethod.SPOKEN_CORRECT) {
+                    // Quick pulse before gliding off-screen
+                    cardScale.animateTo(1.035f, tween(60, easing = FastOutSlowInEasing))
+                    cardScale.animateTo(1.0f, tween(60, easing = FastOutSlowInEasing))
                 }
-                speechControllerRef?.stopListening()
-                setCardMovingAwake(false)
-                progressState.recordSessionCompleted()
-                onSessionFinished(results.toList())
-            } else {
-                // Reset feedback & hint SYNCHRONOUSLY with currentIndex so incoming card NEVER flashes previous revealed answer
-                feedbackState = CardFeedbackState.NEUTRAL
-                showHintTranslation = false
-                usedHintOnCurrentCard = false
-                lastHeardText = null
-                lastFlashedWrongWord = null
-                currentIndex += 1
 
-                // 2. Next card enters from the OPPOSITE direction smoothly on GPU layer
-                offsetX.snapTo(-exitTargetX * 0.55f)
-                cardScale.snapTo(0.92f)
-                cardAlpha.snapTo(0.15f)
+                // 1. Current card ALWAYS glides off-screen smoothly right away (never snaps back or freezes)
                 launch {
-                    cardAlpha.animateTo(1f, tween(durationMillis = 200, easing = AppleGlideEasing))
+                    cardAlpha.animateTo(0f, tween(durationMillis = 185, easing = FastOutSlowInEasing))
                 }
                 launch {
-                    cardScale.animateTo(1f, tween(durationMillis = 240, easing = AppleGlideEasing))
+                    cardScale.animateTo(0.94f, tween(durationMillis = 195, easing = FastOutSlowInEasing))
                 }
                 offsetX.animateTo(
-                    targetValue = 0f,
-                    animationSpec = tween(durationMillis = 240, easing = AppleGlideEasing)
+                    targetValue = exitTargetX,
+                    animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing)
                 )
 
-                // 3. ONLY AFTER the next card has completely arrived in the center:
-                // Settle timestamp, enable speech acceptance, and start listening cleanly once TTS finishes!
-                cardActiveTimestamp = SystemClock.uptimeMillis()
-                isTransitioningCard = false
-                setCardMovingAwake(false)
-                val nextIsReversed = when (progressState.studyDirection) {
-                    StudyDirection.NATIVE_TO_FOREIGN -> false
-                    StudyDirection.FOREIGN_TO_NATIVE -> true
-                    StudyDirection.MIXED -> (currentIndex % 2 == 1)
+                // 2. If enabled in settings, pop a compact bounce readback card in the vacated center while TTS speaks
+                val shouldShowReadbackOverlay = shouldPronounce && progressState.pauseCardWhileSpeaking
+                if (shouldShowReadbackOverlay) {
+                    readbackIsCorrect = isCorrect
+                    readbackIsReversed = cardWasReversed
+                    readbackWord = word
+                    val holdStart = SystemClock.uptimeMillis()
+                    val dynamicMaxWaitMs = (2000L + word.english.length * 60L).coerceIn(2000L, 4500L)
+                    while (!speechFinished.get() && SystemClock.uptimeMillis() - holdStart < dynamicMaxWaitMs) {
+                        delay(40L)
+                    }
+                    val elapsedHold = SystemClock.uptimeMillis() - holdStart
+                    if (elapsedHold < 2000L) {
+                        delay(2000L - elapsedHold)
+                    } else {
+                        delay(220L)
+                    }
+                    readbackWord = null
+                    delay(115L)
                 }
-                val willAutoSpeakOnArrival = nextIsReversed && progressState.autoPronounceEnabled
-                if (hasMicPermState && micAutoState && !willAutoSpeakOnArrival) {
-                    speechControllerRef?.startForNewCard()
+
+                val attempt = CardAttemptResult(
+                    word = word,
+                    isCorrect = isCorrect && !usedHintOnCurrentCard,
+                    method = method,
+                    spokenTranscript = spokenMatch ?: lastHeardText,
+                    wasReversed = cardWasReversed
+                )
+                results.add(attempt)
+                progressState.recordCardAttempt(
+                    result = attempt,
+                    usedHint = usedHintOnCurrentCard,
+                    isReversed = cardWasReversed
+                )
+
+                when {
+                    !isCorrect -> {
+                        // Stage 1 (Unknown): Mark for 2-stage confirmation and re-insert 3 cards ahead for immediate recall
+                        if (word.id !in wordsNeedingSecondConfirmation) {
+                            wordsNeedingSecondConfirmation.add(word.id)
+                        }
+                        val reinsertIndex = (currentIndex + 3).coerceAtMost(sessionQueue.size)
+                        sessionQueue.add(reinsertIndex, word)
+                    }
+                    usedHintOnCurrentCard -> {
+                        // Assisted Recall (used hint): Must be answered once without a hint 5 cards ahead before counting!
+                        val reinsertIndex = (currentIndex + 5).coerceAtMost(sessionQueue.size)
+                        sessionQueue.add(reinsertIndex, word)
+                    }
+                    word.id in wordsNeedingSecondConfirmation -> {
+                        // Stage 2 (First unassisted recall after a mistake):
+                        // Remove from first-check list and schedule one final confirmation 7 cards ahead!
+                        wordsNeedingSecondConfirmation.remove(word.id)
+                        val reinsertIndex = (currentIndex + 7).coerceAtMost(sessionQueue.size)
+                        sessionQueue.add(reinsertIndex, word)
+                    }
+                    else -> {
+                        // Unassisted mastery confirmed!
+                        masteredInSessionCount += 1
+                        if (word.id !in masteredWordIdsInSession) {
+                            masteredWordIdsInSession.add(word.id)
+                        }
+                    }
+                }
+
+                if (masteredWordIdsInSession.size >= sessionTargetCount || currentIndex + 1 >= sessionQueue.size) {
+                    // Only on the very last card: let final pronunciation finish before disposing SpeechController
+                    val startWait = SystemClock.uptimeMillis()
+                    while (!speechFinished.get() && SystemClock.uptimeMillis() - startWait < 1000L) {
+                        delay(40L)
+                    }
+                    speechControllerRef?.stopListening()
+                    setCardMovingAwake(false)
+                    progressState.recordSessionCompleted()
+                    sessionCompleted = true
+                    onSessionFinished(results.toList())
+                } else {
+                    // Reset feedback & hint SYNCHRONOUSLY with currentIndex so incoming card NEVER flashes previous revealed answer
+                    feedbackState = CardFeedbackState.NEUTRAL
+                    showHintTranslation = false
+                    usedHintOnCurrentCard = false
+                    lastHeardText = null
+                    lastFlashedWrongWord = null
+                    currentIndex += 1
+
+                    // 2. Next card enters from the OPPOSITE direction smoothly on GPU layer
+                    offsetX.snapTo(-exitTargetX * 0.55f)
+                    cardScale.snapTo(0.92f)
+                    cardAlpha.snapTo(0.15f)
+                    launch {
+                        cardAlpha.animateTo(1f, tween(durationMillis = 200, easing = AppleGlideEasing))
+                    }
+                    launch {
+                        cardScale.animateTo(1f, tween(durationMillis = 240, easing = AppleGlideEasing))
+                    }
+                    offsetX.animateTo(
+                        targetValue = 0f,
+                        animationSpec = tween(durationMillis = 240, easing = AppleGlideEasing)
+                    )
+
+                    // 3. ONLY AFTER the next card has completely arrived in the center:
+                    // Settle timestamp, enable speech acceptance, and start listening cleanly once TTS finishes!
+                    cardActiveTimestamp = SystemClock.uptimeMillis()
+                    isTransitioningCard = false
+                    setCardMovingAwake(false)
+                    val nextIsReversed = when (progressState.studyDirection) {
+                        StudyDirection.NATIVE_TO_FOREIGN -> false
+                        StudyDirection.FOREIGN_TO_NATIVE -> true
+                        StudyDirection.MIXED -> (currentIndex % 2 == 1)
+                    }
+                    val willAutoSpeakOnArrival = nextIsReversed && progressState.autoPronounceEnabled
+                    if (hasMicPermState && micAutoState && !willAutoSpeakOnArrival) {
+                        speechControllerRef?.startForNewCard()
+                    }
+                }
+            } finally {
+                if (!sessionCompleted) {
+                    readbackWord = null
+                    dragOffsetX = 0f
+                    if (feedbackState != CardFeedbackState.NEUTRAL) {
+                        feedbackState = CardFeedbackState.NEUTRAL
+                    }
+                    isTransitioningCard = false
+                    setCardMovingAwake(false)
+                    if (coroutineScope.isActive && (offsetX.value != 0f || cardScale.value != 1f || cardAlpha.value != 1f)) {
+                        coroutineScope.launch {
+                            if (!isTransitioningCard && !isActiveDrag) {
+                                offsetX.snapTo(0f)
+                                cardScale.snapTo(1f)
+                                cardAlpha.snapTo(1f)
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -607,11 +705,9 @@ fun FlashcardSessionScreen(
     Scaffold(
         containerColor = SurfaceBg
     ) { innerPadding ->
-        val configuration = LocalConfiguration.current
         val isLandscape = configuration.orientation == Configuration.ORIENTATION_LANDSCAPE ||
                 (configuration.screenWidthDp > configuration.screenHeightDp)
-        val isCardInteractive = !isTransitioningCard &&
-                (feedbackState == CardFeedbackState.NEUTRAL || feedbackState == CardFeedbackState.SPOKEN_WRONG_FLASH)
+        val isCardInteractive = isCardCurrentlyInteractive()
 
         // Word translation only reveals on card front via Hint button (answered feedback uses the bounce readback overlay)
         val isTranslationRevealed = showHintTranslation
@@ -658,94 +754,157 @@ fun FlashcardSessionScreen(
             showRecentWordsPanel = !showRecentWordsPanel
         }
         val handleReopenPreviousWord: (VocabWord) -> Unit = reopen@{ targetWord ->
-            if (isTransitioningUpdated) return@reopen
+            if (isTransitioningCard) return@reopen
             showRecentWordsPanel = false
             toggleFeedbackPopup = null
             if (currentWordState?.id == targetWord.id) return@reopen
 
             isTransitioningCard = true
+            isActiveDrag = false
             setCardMovingAwake(true)
+            cardSnapBackJob?.cancel()
+            cardSnapBackJob = null
             wrongWordDebounceJob?.cancel()
+            wrongWordDebounceJob = null
             wrongFlashResetJob?.cancel()
+            wrongFlashResetJob = null
             lastFlashedWrongWord = null
             feedbackState = CardFeedbackState.NEUTRAL
             showHintTranslation = false
             usedHintOnCurrentCard = false
             lastHeardText = null
 
-            coroutineScope.launch {
-                if (hasMicPermState && micAutoState) {
-                    speechControllerRef?.pauseForCardTransition()
-                }
-                launch {
-                    cardAlpha.animateTo(0f, tween(durationMillis = 130, easing = FastOutSlowInEasing))
-                }
-                offsetX.animateTo(320f, tween(durationMillis = 135, easing = FastOutSlowInEasing))
+            cardTransitionJob = coroutineScope.launch {
+                try {
+                    if (dragOffsetX != 0f) {
+                        val startX = offsetX.value + dragOffsetX
+                        offsetX.snapTo(startX)
+                        dragOffsetX = 0f
+                    }
+                    if (hasMicPermState && micAutoState) {
+                        speechControllerRef?.pauseForCardTransition()
+                    }
+                    launch {
+                        cardAlpha.animateTo(0f, tween(durationMillis = 130, easing = FastOutSlowInEasing))
+                    }
+                    offsetX.animateTo(320f, tween(durationMillis = 135, easing = FastOutSlowInEasing))
 
-                sessionQueue.add(currentIndex, targetWord)
+                    sessionQueue.add(currentIndex, targetWord)
 
-                offsetX.snapTo(-420f)
-                cardScale.snapTo(0.93f)
-                cardAlpha.snapTo(0.15f)
-                launch {
-                    cardAlpha.animateTo(1f, tween(durationMillis = 180, easing = AppleGlideEasing))
-                }
-                launch {
-                    cardScale.animateTo(1f, tween(durationMillis = 210, easing = AppleGlideEasing))
-                }
-                offsetX.animateTo(0f, tween(durationMillis = 210, easing = AppleGlideEasing))
+                    offsetX.snapTo(-420f)
+                    cardScale.snapTo(0.93f)
+                    cardAlpha.snapTo(0.15f)
+                    launch {
+                        cardAlpha.animateTo(1f, tween(durationMillis = 180, easing = AppleGlideEasing))
+                    }
+                    launch {
+                        cardScale.animateTo(1f, tween(durationMillis = 210, easing = AppleGlideEasing))
+                    }
+                    offsetX.animateTo(0f, tween(durationMillis = 210, easing = AppleGlideEasing))
 
-                cardActiveTimestamp = SystemClock.uptimeMillis()
-                isTransitioningCard = false
-                setCardMovingAwake(false)
-                val reopenedReversed = when (progressState.studyDirection) {
-                    StudyDirection.NATIVE_TO_FOREIGN -> false
-                    StudyDirection.FOREIGN_TO_NATIVE -> true
-                    StudyDirection.MIXED -> (currentIndex % 2 == 1)
-                }
-                if (hasMicPermState && micAutoState && !(reopenedReversed && progressState.autoPronounceEnabled)) {
-                    speechControllerRef?.startForNewCard()
+                    cardActiveTimestamp = SystemClock.uptimeMillis()
+                    isTransitioningCard = false
+                    setCardMovingAwake(false)
+                    val reopenedReversed = when (progressState.studyDirection) {
+                        StudyDirection.NATIVE_TO_FOREIGN -> false
+                        StudyDirection.FOREIGN_TO_NATIVE -> true
+                        StudyDirection.MIXED -> (currentIndex % 2 == 1)
+                    }
+                    if (hasMicPermState && micAutoState && !(reopenedReversed && progressState.autoPronounceEnabled)) {
+                        speechControllerRef?.startForNewCard()
+                    }
+                } finally {
+                    readbackWord = null
+                    dragOffsetX = 0f
+                    if (feedbackState != CardFeedbackState.NEUTRAL) {
+                        feedbackState = CardFeedbackState.NEUTRAL
+                    }
+                    isTransitioningCard = false
+                    setCardMovingAwake(false)
+                    if (coroutineScope.isActive && (offsetX.value != 0f || cardScale.value != 1f || cardAlpha.value != 1f)) {
+                        coroutineScope.launch {
+                            if (!isTransitioningCard && !isActiveDrag) {
+                                offsetX.snapTo(0f)
+                                cardScale.snapTo(1f)
+                                cardAlpha.snapTo(1f)
+                            }
+                        }
+                    }
                 }
             }
         }
-        val handleDragDelta: (Float) -> Unit = { delta ->
+        val handleDragStart: () -> Unit = {
             if (showRecentWordsPanel) {
                 showRecentWordsPanel = false
             }
             if (toggleFeedbackPopup != null) {
                 toggleFeedbackPopup = null
             }
-            if (isCardInteractive) {
-                coroutineScope.launch {
-                    offsetX.snapTo(offsetX.value + delta)
+            if (!isCardCurrentlyInteractive()) {
+                isActiveDrag = false
+            } else {
+                cardSnapBackJob?.cancel()
+                cardSnapBackJob = null
+                if (feedbackState == CardFeedbackState.SPOKEN_WRONG_FLASH) {
+                    wrongFlashResetJob?.cancel()
+                    wrongFlashResetJob = null
+                    feedbackState = CardFeedbackState.NEUTRAL
+                    lastFlashedWrongWord = null
                 }
+                isActiveDrag = true
             }
         }
-        val handleDragEnd: () -> Unit = {
-            if (isCardInteractive) {
-                val threshold = 190f
-                when {
-                    offsetX.value > threshold -> {
+        val handleDragDelta: (Float) -> Unit = { delta ->
+            if (!isCardCurrentlyInteractive()) {
+                isActiveDrag = false
+            } else {
+                if (!isActiveDrag) {
+                    cardSnapBackJob?.cancel()
+                    cardSnapBackJob = null
+                    isActiveDrag = true
+                }
+                dragOffsetX += delta
+            }
+        }
+        val handleDragEnd: (Float) -> Unit = { velocityX ->
+            val wasDragging = isActiveDrag
+            isActiveDrag = false
+            if (!wasDragging || !isCardCurrentlyInteractive()) {
+                if (!isTransitioningCard && dragOffsetX != 0f) {
+                    snapCardBackToCenter()
+                }
+            } else {
+                when (
+                    evaluateSwipeDecision(
+                        totalOffsetPx = offsetX.value + dragOffsetX,
+                        velocityXPxPerSec = velocityX,
+                        distanceThresholdPx = swipeThresholdPx,
+                        flingVelocityThresholdPxPerSec = swipeFlingVelocityPx,
+                        minFlingDistancePx = swipeMinFlingDistancePx
+                    )
+                ) {
+                    SwipeDecision.KNOW -> {
                         triggerCardResolution(
                             isCorrect = true,
                             method = AnswerMethod.SWIPED_KNOW
                         )
                     }
-                    offsetX.value < -threshold -> {
+                    SwipeDecision.DONT_KNOW -> {
                         triggerCardResolution(
                             isCorrect = false,
                             method = AnswerMethod.SWIPED_DONT_KNOW
                         )
                     }
-                    else -> {
-                        coroutineScope.launch {
-                            offsetX.animateTo(
-                                targetValue = 0f,
-                                animationSpec = tween(durationMillis = 220, easing = AppleGlideEasing)
-                            )
-                        }
+                    SwipeDecision.SNAP_BACK -> {
+                        snapCardBackToCenter()
                     }
                 }
+            }
+        }
+        val handleDragCancel: () -> Unit = {
+            isActiveDrag = false
+            if (isCardCurrentlyInteractive() && (dragOffsetX != 0f || offsetX.value != 0f)) {
+                snapCardBackToCenter()
             }
         }
         val handleToggleMic: () -> Unit = {
@@ -859,7 +1018,7 @@ fun FlashcardSessionScreen(
                         currentWord = currentWord,
                         nextWord = nextWord,
                         thirdWord = thirdWord,
-                        offsetXProvider = { offsetX.value },
+                        offsetXProvider = { offsetX.value + dragOffsetX },
                         cardScaleProvider = { cardScale.value },
                         cardAlphaProvider = { cardAlpha.value },
                         feedbackState = feedbackState,
@@ -877,8 +1036,10 @@ fun FlashcardSessionScreen(
                         onToggleRecentWordsPanel = handleToggleRecentWordsPanel,
                         onReplayRecentWord = handleReplayWordText,
                         onReopenRecentWord = handleReopenPreviousWord,
+                        onDragStart = handleDragStart,
                         onDragDelta = handleDragDelta,
                         onDragEnd = handleDragEnd,
+                        onDragCancel = handleDragCancel,
                         isReversed = isReversedCard,
                         isListening = isListening,
                         micAutoEnabled = micAutoEnabled,
@@ -976,7 +1137,7 @@ fun FlashcardSessionScreen(
                     nextWord = nextWord,
                     thirdWord = thirdWord,
                     srsStat = currentWordSrsStat,
-                    offsetXProvider = { offsetX.value },
+                    offsetXProvider = { offsetX.value + dragOffsetX },
                     cardScaleProvider = { cardScale.value },
                     cardAlphaProvider = { cardAlpha.value },
                     feedbackState = feedbackState,
@@ -994,8 +1155,10 @@ fun FlashcardSessionScreen(
                     onToggleRecentWordsPanel = handleToggleRecentWordsPanel,
                     onReplayRecentWord = handleReplayWordText,
                     onReopenRecentWord = handleReopenPreviousWord,
+                    onDragStart = handleDragStart,
                     onDragDelta = handleDragDelta,
                     onDragEnd = handleDragEnd,
+                    onDragCancel = handleDragCancel,
                     isReversed = isReversedCard,
                     isListening = isListening,
                     micAutoEnabled = micAutoEnabled,
@@ -2053,8 +2216,10 @@ private fun Flashcard3DStackArea(
     onToggleRecentWordsPanel: () -> Unit = {},
     onReplayRecentWord: (String) -> Unit = {},
     onReopenRecentWord: (VocabWord) -> Unit = {},
+    onDragStart: () -> Unit = {},
     onDragDelta: (Float) -> Unit,
-    onDragEnd: () -> Unit,
+    onDragEnd: (Float) -> Unit,
+    onDragCancel: () -> Unit = {},
     modifier: Modifier = Modifier,
     isReversed: Boolean = false,
     isListening: Boolean = false,
@@ -2094,8 +2259,10 @@ private fun Flashcard3DStackArea(
             onToggleRecentWordsPanel = onToggleRecentWordsPanel,
             onReplayRecentWord = onReplayRecentWord,
             onReopenRecentWord = onReopenRecentWord,
+            onDragStart = onDragStart,
             onDragDelta = onDragDelta,
             onDragEnd = onDragEnd,
+            onDragCancel = onDragCancel,
             isReversed = isReversed,
             isListening = isListening,
             micAutoEnabled = micAutoEnabled
@@ -2705,18 +2872,27 @@ private fun SwipeableVocabCard(
     onToggleRecentWordsPanel: () -> Unit = {},
     onReplayRecentWord: (String) -> Unit = {},
     onReopenRecentWord: (VocabWord) -> Unit = {},
+    onDragStart: () -> Unit = {},
     onDragDelta: (Float) -> Unit,
-    onDragEnd: () -> Unit,
+    onDragEnd: (Float) -> Unit,
+    onDragCancel: () -> Unit = {},
     isReversed: Boolean = false,
     isListening: Boolean = false,
     micAutoEnabled: Boolean = true
 ) {
-    // Derived states so swipe badges only recompose when crossing the 75px threshold, NOT every frame!
-    val showLeftSwipeBadge by remember {
-        derivedStateOf { offsetXProvider() < -75f }
+    val currentOffsetXProvider by rememberUpdatedState(offsetXProvider)
+    val currentOnDragStart by rememberUpdatedState(onDragStart)
+    val currentOnDragDelta by rememberUpdatedState(onDragDelta)
+    val currentOnDragEnd by rememberUpdatedState(onDragEnd)
+    val currentOnDragCancel by rememberUpdatedState(onDragCancel)
+    val badgeThresholdPx = with(LocalDensity.current) { 26.dp.toPx() }
+
+    // Derived states so swipe badges only recompose when crossing the 26dp threshold, NOT every frame!
+    val showLeftSwipeBadge by remember(badgeThresholdPx) {
+        derivedStateOf { currentOffsetXProvider() < -badgeThresholdPx }
     }
-    val showRightSwipeBadge by remember {
-        derivedStateOf { offsetXProvider() > 75f }
+    val showRightSwipeBadge by remember(badgeThresholdPx) {
+        derivedStateOf { currentOffsetXProvider() > badgeThresholdPx }
     }
 
     val isListeningActive = micAutoEnabled && isListening && feedbackState == CardFeedbackState.NEUTRAL
@@ -2757,12 +2933,34 @@ private fun SwipeableVocabCard(
     )
 
     // Draw shadow outside the alpha graphicsLayer so saveLayer never clips shadow spread to a sharp rectangle
+    // Place .pointerInput(Unit) BEFORE .graphicsLayer so touch deltas are read in the stationary card slot!
     Box(
         modifier = Modifier
             .fillMaxWidth()
             .fillMaxHeight(0.97f)
+            .pointerInput(Unit) {
+                val velocityTracker = VelocityTracker()
+                detectHorizontalDragGestures(
+                    onDragStart = {
+                        velocityTracker.resetTracking()
+                        currentOnDragStart()
+                    },
+                    onDragEnd = {
+                        val velocityX = velocityTracker.calculateVelocity().x
+                        currentOnDragEnd(velocityX)
+                    },
+                    onDragCancel = {
+                        currentOnDragCancel()
+                    },
+                    onHorizontalDrag = { change, dragAmount ->
+                        change.consume()
+                        velocityTracker.addPosition(change.uptimeMillis, change.position)
+                        currentOnDragDelta(dragAmount)
+                    }
+                )
+            }
             .graphicsLayer {
-                val x = offsetXProvider()
+                val x = currentOffsetXProvider()
                 val s = scaleProvider()
                 translationX = x
                 translationY = -abs(x) * 0.035f
@@ -2779,16 +2977,6 @@ private fun SwipeableVocabCard(
                 shadowColor = if (isListeningActive) AppleBlue else Color.Black,
                 alphaProvider = alphaProvider
             )
-            .pointerInput(word.id) {
-                detectHorizontalDragGestures(
-                    onDragEnd = { onDragEnd() },
-                    onDragCancel = { onDragEnd() },
-                    onHorizontalDrag = { change, dragAmount ->
-                        change.consume()
-                        onDragDelta(dragAmount)
-                    }
-                )
-            }
     ) {
         Surface(
             shape = RoundedCornerShape(34.dp),

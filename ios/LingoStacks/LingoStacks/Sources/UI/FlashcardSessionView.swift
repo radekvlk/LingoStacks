@@ -754,6 +754,7 @@ public struct FlashcardSessionView: View {
     }
 
     private func handleDragEnd(gesture: DragGesture.Value) {
+        guard !isCardTransitioning else { return }
         let threshold: CGFloat = 85
         if gesture.translation.width > threshold {
             triggerCardResolution(isCorrect: true, method: .swipedKnow)
