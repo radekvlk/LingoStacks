@@ -1,0 +1,10 @@
+<en-GB>
+• Fixed an issue where flashcard swiping left/right could freeze after several rapid swipes.
+• Smoother swipe gesture handling with quick-flick support and density-aware thresholds.
+• Fixed CEFR level badge (e.g. A1) wrapping vertically on narrow displays.
+</en-GB>
+<cs-CZ>
+• Oprava zasekávání karet při opakovaném rychlém swipování doleva a doprava.
+• Plynulejší ovládání gesty včetně podpory rychého švihnutí prstem.
+• Oprava zalomení štítku úrovně (např. A1) na dva řádky u užších displejů.
+</cs-CZ>

@@ -13,8 +13,8 @@ android {
         applicationId = "cz.slovickaspeak.app"
         minSdk = 26
         targetSdk = 36
-        versionCode = 124
-        versionName = "1.0.18"
+        versionCode = 125
+        versionName = "1.0.19"
 
         vectorDrawables {
             useSupportLibrary = true
